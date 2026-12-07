@@ -1,9 +1,10 @@
 //! Object file loading, parsing, and relocation.
 
 use std::{
-    borrow::ToOwned as _,
+    borrow::{Cow, ToOwned as _},
+    cell::LazyCell,
     collections::BTreeMap,
-    ffi::{CStr, CString, FromBytesWithNulError},
+    ffi::{CStr, FromBytesWithNulError},
     mem, ptr,
     slice::from_raw_parts_mut,
     str::FromStr,
@@ -12,16 +13,13 @@ use std::{
 
 use log::debug;
 use object::{
-    Endianness, ObjectSymbol as _, ObjectSymbolTable as _, RelocationTarget, SectionIndex,
-    SectionKind, SymbolKind,
+    Endian as _, Endianness, ObjectSymbol as _, ObjectSymbolTable as _, RelocationTarget,
+    SectionIndex, SectionKind, SymbolKind,
     read::{Object as _, ObjectSection as _, Section as ObjSection},
 };
 
 use crate::{
-    btf::{
-        Array, Btf, BtfError, BtfExt, BtfFeatures, BtfType, DataSecEntry, FuncSecInfo, LineSecInfo,
-        Struct,
-    },
+    btf::{Array, Btf, BtfError, BtfExt, BtfType, DataSecEntry, FuncSecInfo, LineSecInfo, Struct},
     generated::{
         BPF_CALL, BPF_F_RDONLY_PROG, BPF_JMP, BPF_K, bpf_func_id, bpf_insn, bpf_map_info,
         bpf_map_type::BPF_MAP_TYPE_ARRAY,
@@ -37,99 +35,13 @@ use crate::{
 
 const KERNEL_VERSION_ANY: u32 = 0xFFFF_FFFE;
 
-/// Features implements BPF and BTF feature detection
-#[derive(Default, Debug)]
-pub struct Features {
-    bpf_name: bool,
-    bpf_probe_read_kernel: bool,
-    bpf_perf_link: bool,
-    bpf_global_data: bool,
-    bpf_cookie: bool,
-    cpumap_prog_id: bool,
-    devmap_prog_id: bool,
-    btf: Option<BtfFeatures>,
-}
-
-impl Features {
-    #[doc(hidden)]
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "this interface is terrible"
-    )]
-    #[expect(clippy::too_many_arguments, reason = "this interface is terrible")]
-    pub const fn new(
-        bpf_name: bool,
-        bpf_probe_read_kernel: bool,
-        bpf_perf_link: bool,
-        bpf_global_data: bool,
-        bpf_cookie: bool,
-        cpumap_prog_id: bool,
-        devmap_prog_id: bool,
-        btf: Option<BtfFeatures>,
-    ) -> Self {
-        Self {
-            bpf_name,
-            bpf_probe_read_kernel,
-            bpf_perf_link,
-            bpf_global_data,
-            bpf_cookie,
-            cpumap_prog_id,
-            devmap_prog_id,
-            btf,
-        }
-    }
-
-    /// Returns whether BPF program names and map names are supported.
-    ///
-    /// Although the feature probe performs the check for program name, we can use this to also
-    /// detect if map name is supported since they were both introduced in the same commit.
-    pub const fn bpf_name(&self) -> bool {
-        self.bpf_name
-    }
-
-    /// Returns whether the `bpf_probe_read_kernel` helper is supported.
-    pub const fn bpf_probe_read_kernel(&self) -> bool {
-        self.bpf_probe_read_kernel
-    }
-
-    /// Returns whether `bpf_links` are supported for Kprobes/Uprobes/Tracepoints.
-    pub const fn bpf_perf_link(&self) -> bool {
-        self.bpf_perf_link
-    }
-
-    /// Returns whether BPF program global data is supported.
-    pub const fn bpf_global_data(&self) -> bool {
-        self.bpf_global_data
-    }
-
-    /// Returns whether BPF program cookie is supported.
-    pub const fn bpf_cookie(&self) -> bool {
-        self.bpf_cookie
-    }
-
-    /// Returns whether XDP CPU Maps support chained program IDs.
-    pub const fn cpumap_prog_id(&self) -> bool {
-        self.cpumap_prog_id
-    }
-
-    /// Returns whether XDP Device Maps support chained program IDs.
-    pub const fn devmap_prog_id(&self) -> bool {
-        self.devmap_prog_id
-    }
-
-    /// If BTF is supported, returns which BTF features are supported.
-    pub const fn btf(&self) -> Option<&BtfFeatures> {
-        self.btf.as_ref()
-    }
-}
-
 /// The loaded object file representation
 #[derive(Clone, Debug)]
-pub struct Object {
+pub struct Object<'a> {
     /// The endianness
     pub endianness: Endianness,
     /// Program license
-    pub license: CString,
+    pub license: Cow<'a, CStr>,
     /// Kernel version
     pub kernel_version: Option<u32>,
     /// Program BTF
@@ -140,7 +52,7 @@ pub struct Object {
     pub maps: HashMap<String, Map>,
     /// A hash map of programs, using the program names parsed
     /// in [`ProgramSection`]s as keys.
-    pub programs: HashMap<String, Program>,
+    pub programs: HashMap<String, Program<'a>>,
     /// Functions
     pub functions: BTreeMap<(usize, u64), Function>,
     pub(crate) relocations: HashMap<SectionIndex, HashMap<u64, Relocation>>,
@@ -154,9 +66,9 @@ pub struct Object {
 
 /// An eBPF program
 #[derive(Debug, Clone)]
-pub struct Program {
+pub struct Program<'a> {
     /// The license
-    pub license: CString,
+    pub license: Cow<'a, CStr>,
     /// The kernel version
     pub kernel_version: Option<u32>,
     /// The section containing the program
@@ -167,7 +79,24 @@ pub struct Program {
     pub address: u64,
 }
 
-impl Program {
+impl Program<'_> {
+    fn into_owned(self) -> Program<'static> {
+        let Self {
+            license,
+            kernel_version,
+            section,
+            section_index,
+            address,
+        } = self;
+        Program {
+            license: license.into_owned().into(),
+            kernel_version,
+            section,
+            section_index,
+            address,
+        }
+    }
+
     /// The key used by [`Object::functions`]
     pub const fn function_key(&self) -> (usize, u64) {
         (self.section_index, self.address)
@@ -226,63 +155,128 @@ pub struct Function {
 /// - `fmod_ret+`, `fmod_ret.s+`
 /// - `iter+`, `iter.s+`
 #[derive(Debug, Clone)]
-#[expect(missing_docs, reason = "TODO")]
 pub enum ProgramSection {
+    /// A kretprobe, fired when a kernel function returns (`kretprobe`).
     KRetProbe,
+    /// A kprobe, fired when a kernel function is entered (`kprobe`).
     KProbe,
+    /// A uprobe, fired when a userspace function is entered (`uprobe`).
     UProbe {
+        /// Whether the program is sleepable, parsed from the `.s` suffix.
         sleepable: bool,
+        /// Whether the section name is `uprobe.multi` or `uprobe.multi.s`. Such
+        /// programs are loaded with the `BPF_TRACE_UPROBE_MULTI` attach type
+        /// and attached through a `uprobe_multi` link.
+        multi: bool,
     },
+    /// A uretprobe, fired when a userspace function returns (`uretprobe`).
     URetProbe {
+        /// Whether the program is sleepable, parsed from the `.s` suffix.
         sleepable: bool,
+        /// Whether the section name is `uretprobe.multi` or `uretprobe.multi.s`. Such
+        /// programs are loaded with the `BPF_TRACE_UPROBE_MULTI` attach type
+        /// and attached through a `uprobe_multi` link.
+        multi: bool,
     },
+    /// A kernel tracepoint program (`tracepoint`, `tp`).
     TracePoint,
+    /// A socket filter program (`socket`).
     SocketFilter,
+    /// An XDP packet processing program (`xdp`).
     Xdp {
+        /// Whether the program supports multi-buffer (fragmented) packets,
+        /// parsed from the `xdp.frags` section name.
         frags: bool,
+        /// The target parsed from the section name: an interface (`xdp`), a
+        /// CPU map (`xdp/cpumap`), or a device map (`xdp/devmap`). For an
+        /// interface, generic, driver, or hardware mode is selected at attach
+        /// time.
         attach_type: XdpAttachType,
     },
+    /// A program run on messages sent from a socket in a sockmap (`sk_msg`).
     SkMsg,
+    /// A sockmap program that parses a socket stream (`sk_skb/stream_parser`)
+    /// or returns a verdict on it (`sk_skb/stream_verdict`).
     SkSkbStream {
+        /// Whether this program is the stream parser or the stream verdict.
         kind: SkSkbKind,
     },
+    /// A program invoked for socket operation callbacks (`sockops`).
     SockOps,
+    /// A traffic control (tc) classifier program (`classifier`).
     SchedClassifier,
+    /// A program filtering packets on a cgroup (`cgroup_skb/ingress`,
+    /// `cgroup_skb/egress`, or `cgroup/skb`).
     CgroupSkb {
+        /// The attach type parsed from the section name, or `None` when the
+        /// section did not specify a direction.
         attach_type: Option<CgroupSkbAttachType>,
     },
+    /// A program attached to socket address operations on a cgroup, such as
+    /// `bind` or `connect` (`cgroup/bind4`, `cgroup/connect6`, ...).
     CgroupSockAddr {
+        /// The attach type parsed from the section name.
         attach_type: CgroupSockAddrAttachType,
     },
+    /// A program controlling `sysctl` access on a cgroup (`cgroup/sysctl`).
     CgroupSysctl,
+    /// A program attached to `getsockopt`/`setsockopt` on a cgroup
+    /// (`cgroup/getsockopt`, `cgroup/setsockopt`).
     CgroupSockopt {
+        /// The attach type parsed from the section name.
         attach_type: CgroupSockoptAttachType,
     },
+    /// A program decoding infrared signals in LIRC mode2 (`lirc_mode2`).
     LircMode2,
+    /// A program attached to a perf event (`perf_event`).
     PerfEvent,
+    /// A raw tracepoint program (`raw_tp`, `raw_tracepoint`).
     RawTracePoint,
+    /// A Linux Security Module (LSM) hook program (`lsm`).
     Lsm {
+        /// Whether the program is sleepable, parsed from the `.s` suffix.
         sleepable: bool,
     },
+    /// A cgroup-scoped LSM hook program (`lsm_cgroup`).
     LsmCgroup,
+    /// A BTF-typed raw tracepoint program (`tp_btf`).
     BtfTracePoint,
+    /// A program attached to the entry of a kernel function via a BPF
+    /// trampoline (`fentry`).
     FEntry {
+        /// Whether the program is sleepable, parsed from the `.s` suffix.
         sleepable: bool,
     },
+    /// A program attached to the exit of a kernel function via a BPF
+    /// trampoline (`fexit`).
     FExit {
+        /// Whether the program is sleepable, parsed from the `.s` suffix.
         sleepable: bool,
     },
+    /// A flow dissector program (`flow_dissector`).
     FlowDissector,
+    /// An extension program that replaces a function in another program
+    /// (`freplace`).
     Extension,
+    /// A program selecting a socket for an incoming packet (`sk_lookup`).
     SkLookup,
+    /// A program selecting a socket from a reuseport group (`sk_reuseport`).
+    /// Use `sk_reuseport/migrate` to also select a socket when a listener closes.
     SkReuseport {
+        /// The attach type parsed from the section name.
         attach_type: SkReuseportAttachType,
     },
+    /// A program attached to socket lifecycle events on a cgroup, such as
+    /// socket creation or bind (`cgroup/sock`, `cgroup/post_bind4`, ...).
     CgroupSock {
+        /// The attach type parsed from the section name.
         attach_type: CgroupSockAttachType,
     },
+    /// A program controlling device access on a cgroup (`cgroup/dev`).
     CgroupDevice,
+    /// A BPF iterator program (`iter`).
     Iter {
+        /// Whether the program is sleepable, parsed from the `.s` suffix.
         sleepable: bool,
     },
 }
@@ -306,10 +300,38 @@ impl FromStr for ProgramSection {
         Ok(match kind {
             "kprobe" => Self::KProbe,
             "kretprobe" => Self::KRetProbe,
-            "uprobe" => Self::UProbe { sleepable: false },
-            "uprobe.s" => Self::UProbe { sleepable: true },
-            "uretprobe" => Self::URetProbe { sleepable: false },
-            "uretprobe.s" => Self::URetProbe { sleepable: true },
+            "uprobe" => Self::UProbe {
+                sleepable: false,
+                multi: false,
+            },
+            "uprobe.s" => Self::UProbe {
+                sleepable: true,
+                multi: false,
+            },
+            "uprobe.multi" => Self::UProbe {
+                sleepable: false,
+                multi: true,
+            },
+            "uprobe.multi.s" => Self::UProbe {
+                sleepable: true,
+                multi: true,
+            },
+            "uretprobe" => Self::URetProbe {
+                sleepable: false,
+                multi: false,
+            },
+            "uretprobe.s" => Self::URetProbe {
+                sleepable: true,
+                multi: false,
+            },
+            "uretprobe.multi" => Self::URetProbe {
+                sleepable: false,
+                multi: true,
+            },
+            "uretprobe.multi.s" => Self::URetProbe {
+                sleepable: true,
+                multi: true,
+            },
             "xdp" | "xdp.frags" => Self::Xdp {
                 frags: kind == "xdp.frags",
                 attach_type: match pieces.next() {
@@ -463,25 +485,30 @@ impl FromStr for ProgramSection {
     }
 }
 
-impl Object {
+impl<'a> Object<'a> {
     /// Parses the binary data as an object file into an [Object]
-    pub fn parse(data: &[u8]) -> Result<Self, ParseError> {
+    pub fn parse(data: &'a [u8]) -> Result<Self, ParseError> {
         let obj = object::read::File::parse(data).map_err(ParseError::ElfError)?;
         let endianness = obj.endianness();
 
         let license = if let Some(section) = obj.section_by_name("license") {
-            parse_license(Section::try_from(&section)?.data)?
+            let SectionIndex(index) = section.index();
+            let data = section
+                .data()
+                .map_err(|error| ParseError::SectionError { index, error })?;
+            parse_license(data)?
         } else {
-            CString::new("GPL").unwrap()
+            c"GPL"
         };
 
         let kernel_version = if let Some(section) = obj.section_by_name("version") {
-            parse_version(Section::try_from(&section)?.data, endianness)?
+            let section = Section::try_from(&section)?;
+            parse_version(section.data, endianness)?
         } else {
             None
         };
 
-        let mut bpf_obj = Self::new(endianness, license, kernel_version);
+        let mut bpf_obj = Self::new(endianness, license.into(), kernel_version);
 
         if let Some(symbol_table) = obj.symbol_table() {
             for symbol in symbol_table.symbols() {
@@ -498,6 +525,7 @@ impl Object {
                     size: symbol.size(),
                     is_definition: symbol.is_definition(),
                     kind: symbol.kind(),
+                    is_weak: symbol.is_weak(),
                 };
                 bpf_obj.symbol_table.insert(symbol.index().0, sym);
                 if let Some(section_idx) = symbol.section().index() {
@@ -521,13 +549,15 @@ impl Object {
             if let Some(s) = obj.section_by_name(".BTF.ext") {
                 bpf_obj.parse_section(Section::try_from(&s)?)?;
             }
+
+            bpf_obj.collect_ksyms_from_btf()?;
         }
 
         for s in obj.sections() {
-            if let Ok(name) = s.name() {
-                if name == ".BTF" || name == ".BTF.ext" {
-                    continue;
-                }
+            if let Ok(name) = s.name()
+                && (name == ".BTF" || name == ".BTF.ext")
+            {
+                continue;
             }
 
             bpf_obj.parse_section(Section::try_from(&s)?)?;
@@ -536,7 +566,44 @@ impl Object {
         Ok(bpf_obj)
     }
 
-    fn new(endianness: Endianness, license: CString, kernel_version: Option<u32>) -> Self {
+    /// Converts this object into one that can outlive the input bytes.
+    pub fn into_owned(self) -> Object<'static> {
+        let Self {
+            endianness,
+            license,
+            kernel_version,
+            btf,
+            btf_ext,
+            maps,
+            programs,
+            functions,
+            relocations,
+            symbol_table,
+            symbols_by_section,
+            section_infos,
+            symbol_offset_by_name,
+        } = self;
+        Object {
+            endianness,
+            license: license.into_owned().into(),
+            kernel_version,
+            btf,
+            btf_ext,
+            maps,
+            programs: programs
+                .into_iter()
+                .map(|(name, program)| (name, program.into_owned()))
+                .collect(),
+            functions,
+            relocations,
+            symbol_table,
+            symbols_by_section,
+            section_infos,
+            symbol_offset_by_name,
+        }
+    }
+
+    fn new(endianness: Endianness, license: Cow<'a, CStr>, kernel_version: Option<u32>) -> Self {
         Self {
             endianness,
             license,
@@ -659,7 +726,7 @@ impl Object {
         program_section: ProgramSection,
         name: String,
         symbol: &Symbol,
-    ) -> Result<(Program, Function), ParseError> {
+    ) -> Result<(Program<'a>, Function), ParseError> {
         let offset = symbol.address as usize - section.address as usize;
         let (func_info, line_info, func_info_rec_size, line_info_rec_size) =
             get_func_and_line_info(self.btf_ext.as_ref(), symbol, section, offset, true);
@@ -812,7 +879,7 @@ impl Object {
     // Parses multiple map definition contained in a single `maps` section (which is
     // different from `.maps` which is used for BTF). We can tell where each map is
     // based on the symbol table.
-    fn parse_maps_section<'a, I: Iterator<Item = &'a usize>>(
+    fn parse_maps_section<'symbols, I: Iterator<Item = &'symbols usize>>(
         &self,
         maps: &mut HashMap<String, Map>,
         section: &Section<'_>,
@@ -910,10 +977,16 @@ impl Object {
         Ok(())
     }
 
-    /// Sanitize BPF functions.
-    pub fn sanitize_functions(&mut self, features: &Features) {
+    /// Sanitizes BPF functions.
+    pub fn sanitize_functions(&mut self, probe_read_kernel_supported: impl FnOnce() -> bool) {
+        // Checking whether the kernel supports the address-space-specific probe-read
+        // helpers can require loading a small BPF program. Defer the check until the
+        // sanitization encounters a call to one of those helpers, then reuse the result.
+        let support = LazyCell::new(probe_read_kernel_supported);
+        let probe_read_kernel_supported = || *support;
+
         for function in self.functions.values_mut() {
-            function.sanitize(features);
+            function.sanitize(&probe_read_kernel_supported);
         }
     }
 }
@@ -927,32 +1000,29 @@ fn insn_is_helper_call(ins: bpf_insn) -> bool {
 }
 
 impl Function {
-    fn sanitize(&mut self, features: &Features) {
+    fn sanitize(&mut self, probe_read_kernel_supported: &impl Fn() -> bool) {
+        const BPF_FUNC_PROBE_READ_KERNEL: i32 = bpf_func_id::BPF_FUNC_probe_read_kernel as i32;
+        const BPF_FUNC_PROBE_READ_USER: i32 = bpf_func_id::BPF_FUNC_probe_read_user as i32;
+        const BPF_FUNC_PROBE_READ: i32 = bpf_func_id::BPF_FUNC_probe_read as i32;
+        const BPF_FUNC_PROBE_READ_KERNEL_STR: i32 =
+            bpf_func_id::BPF_FUNC_probe_read_kernel_str as i32;
+        const BPF_FUNC_PROBE_READ_USER_STR: i32 = bpf_func_id::BPF_FUNC_probe_read_user_str as i32;
+        const BPF_FUNC_PROBE_READ_STR: i32 = bpf_func_id::BPF_FUNC_probe_read_str as i32;
+
         for inst in &mut self.instructions {
             if !insn_is_helper_call(*inst) {
                 continue;
             }
 
-            if !features.bpf_probe_read_kernel {
-                const BPF_FUNC_PROBE_READ_KERNEL: i32 =
-                    bpf_func_id::BPF_FUNC_probe_read_kernel as i32;
-                const BPF_FUNC_PROBE_READ_USER: i32 = bpf_func_id::BPF_FUNC_probe_read_user as i32;
-                const BPF_FUNC_PROBE_READ: i32 = bpf_func_id::BPF_FUNC_probe_read as i32;
-                const BPF_FUNC_PROBE_READ_KERNEL_STR: i32 =
-                    bpf_func_id::BPF_FUNC_probe_read_kernel_str as i32;
-                const BPF_FUNC_PROBE_READ_USER_STR: i32 =
-                    bpf_func_id::BPF_FUNC_probe_read_user_str as i32;
-                const BPF_FUNC_PROBE_READ_STR: i32 = bpf_func_id::BPF_FUNC_probe_read_str as i32;
-
-                match inst.imm {
-                    BPF_FUNC_PROBE_READ_KERNEL | BPF_FUNC_PROBE_READ_USER => {
-                        inst.imm = BPF_FUNC_PROBE_READ;
-                    }
-                    BPF_FUNC_PROBE_READ_KERNEL_STR | BPF_FUNC_PROBE_READ_USER_STR => {
-                        inst.imm = BPF_FUNC_PROBE_READ_STR;
-                    }
-                    _ => {}
+            let fallback = match inst.imm {
+                BPF_FUNC_PROBE_READ_KERNEL | BPF_FUNC_PROBE_READ_USER => BPF_FUNC_PROBE_READ,
+                BPF_FUNC_PROBE_READ_KERNEL_STR | BPF_FUNC_PROBE_READ_USER_STR => {
+                    BPF_FUNC_PROBE_READ_STR
                 }
+                _ => continue,
+            };
+            if !probe_read_kernel_supported() {
+                inst.imm = fallback;
             }
         }
     }
@@ -960,8 +1030,8 @@ impl Function {
 
 /// Errors caught during parsing the object file
 #[derive(Debug, thiserror::Error)]
-#[expect(missing_docs, reason = "TODO")]
 pub enum ParseError {
+    /// The ELF data of the object file could not be parsed.
     #[error("error parsing ELF data")]
     ElfError(object::read::Error),
 
@@ -969,60 +1039,121 @@ pub enum ParseError {
     #[error("BTF error")]
     BtfError(#[from] BtfError),
 
-    #[error("invalid license `{data:?}`: missing NULL terminator")]
-    MissingLicenseNullTerminator { data: Vec<u8> },
+    /// The license section does not contain a valid C string.
+    #[error("invalid license `{data:?}`: {source}")]
+    InvalidLicense {
+        /// The original license section bytes.
+        data: Vec<u8>,
+        /// The error validating the C string.
+        source: FromBytesWithNulError,
+    },
 
-    #[error("invalid license `{data:?}`")]
-    InvalidLicense { data: Vec<u8> },
-
+    /// The `version` section must contain exactly four bytes.
     #[error("invalid kernel version `{data:?}`")]
-    InvalidKernelVersion { data: Vec<u8> },
+    InvalidKernelVersion {
+        /// The raw contents of the `version` section.
+        data: Vec<u8>,
+    },
 
+    /// The section at the given index could not be parsed.
     #[error("error parsing section with index {index}")]
     SectionError {
+        /// The index of the section that failed to parse.
         index: usize,
+        /// The underlying parsing error.
         error: object::read::Error,
     },
 
+    /// A relocation refers to a target that is not supported.
     #[error("unsupported relocation target")]
     UnsupportedRelocationTarget,
 
+    /// A program section name could not be parsed into a known section type.
     #[error("invalid program section `{section}`")]
-    InvalidProgramSection { section: String },
+    InvalidProgramSection {
+        /// The section name that could not be parsed.
+        section: String,
+    },
 
+    /// The instruction bytes end with a partial BPF instruction.
     #[error("invalid program code")]
     InvalidProgramCode,
 
+    /// The definition of the named map could not be parsed.
     #[error("error parsing map `{name}`")]
-    InvalidMapDefinition { name: String },
+    InvalidMapDefinition {
+        /// The name of the map whose definition failed to parse.
+        name: String,
+    },
 
+    /// Two or more symbols in the same section share the same address.
     #[error("two or more symbols in section `{section_index}` have the same address {address:#X}")]
-    SymbolTableConflict { section_index: usize, address: u64 },
+    SymbolTableConflict {
+        /// The index of the section containing the conflicting symbols.
+        section_index: usize,
+        /// The address shared by the conflicting symbols.
+        address: u64,
+    },
 
+    /// While parsing a text section, no symbol starts at the address of the
+    /// next instruction.
     #[error("unknown symbol in section `{section_index}` at address {address:#X}")]
-    UnknownSymbol { section_index: usize, address: u64 },
+    UnknownSymbol {
+        /// The index of the text section being parsed.
+        section_index: usize,
+        /// The address in the section at which no symbol was found.
+        address: u64,
+    },
 
+    /// A symbol in the symbol table is invalid.
     #[error("invalid symbol, index `{index}` name: {}", .name.as_deref().unwrap_or("[unknown]"))]
-    InvalidSymbol { index: usize, name: Option<String> },
+    InvalidSymbol {
+        /// The index of the symbol in the symbol table.
+        index: usize,
+        /// The name of the symbol, if one is available.
+        name: Option<String>,
+    },
 
+    /// Global data could not be patched into a map, either because the size of
+    /// the provided data does not match the symbol's size, or because the
+    /// symbol's address range lies outside the map's data.
     #[error("symbol {name} has size `{sym_size}`, but provided data is of size `{data_size}`")]
     InvalidGlobalData {
+        /// The name of the symbol.
         name: String,
+        /// The size declared by the symbol.
         sym_size: u64,
+        /// The size of the data provided to patch the symbol with.
         data_size: usize,
     },
 
+    /// A symbol required by a lookup was missing from the relevant symbol set.
     #[error("symbol with name {name} not found in the symbols table")]
-    SymbolNotFound { name: String },
+    SymbolNotFound {
+        /// The name or index used to look up the missing symbol.
+        name: String,
+    },
 
+    /// No map was found for the section at the given index.
     #[error("map for section with index {index} not found")]
-    MapNotFound { index: usize },
+    MapNotFound {
+        /// The index of the section.
+        index: usize,
+    },
 
+    /// A symbol in the `maps` section has no name.
     #[error("the map number {i} in the `maps` section doesn't have a symbol name")]
-    MapSymbolNameNotFound { i: usize },
+    MapSymbolNameNotFound {
+        /// The index of the unnamed symbol in the symbol table.
+        i: usize,
+    },
 
+    /// The named section does not contain any symbols.
     #[error("no symbols found in the {section_name} section")]
-    NoSymbolsForSection { section_name: String },
+    NoSymbolsForSection {
+        /// The name of the section.
+        section_name: String,
+    },
 
     /// No BTF parsed for object
     #[error("no BTF parsed for object")]
@@ -1147,43 +1278,23 @@ impl<'a> TryFrom<&'a ObjSection<'_, '_>> for Section<'a> {
     }
 }
 
-fn parse_license(data: &[u8]) -> Result<CString, ParseError> {
-    if data.len() < 2 {
-        return Err(ParseError::InvalidLicense {
-            data: data.to_vec(),
-        });
-    }
-    CStr::from_bytes_with_nul(data)
-        .map_err(|err| match err {
-            FromBytesWithNulError::NotNulTerminated => ParseError::MissingLicenseNullTerminator {
-                data: data.to_vec(),
-            },
-            FromBytesWithNulError::InteriorNul { position: _ } => ParseError::InvalidLicense {
-                data: data.to_vec(),
-            },
-        })
-        .map(ToOwned::to_owned)
+fn parse_license(data: &[u8]) -> Result<&CStr, ParseError> {
+    CStr::from_bytes_with_nul(data).map_err(|source| ParseError::InvalidLicense {
+        data: data.to_vec(),
+        source,
+    })
 }
 
 fn parse_version(data: &[u8], endianness: Endianness) -> Result<Option<u32>, ParseError> {
-    let data = match data.len() {
-        4 => data.try_into().unwrap(),
-        _ => {
-            return Err(ParseError::InvalidKernelVersion {
+    let data = data
+        .try_into()
+        .map_err(
+            |std::array::TryFromSliceError { .. }| ParseError::InvalidKernelVersion {
                 data: data.to_vec(),
-            });
-        }
-    };
+            },
+        )?;
 
-    #[expect(
-        clippy::big_endian_bytes,
-        clippy::little_endian_bytes,
-        reason = "that's the point"
-    )]
-    let v = match endianness {
-        Endianness::Big => u32::from_be_bytes(data),
-        Endianness::Little => u32::from_le_bytes(data),
-    };
+    let v = endianness.read_u32(data);
 
     Ok(if v == KERNEL_VERSION_ANY {
         None
@@ -1474,11 +1585,12 @@ pub const fn parse_map_info(info: bpf_map_info, pinned: PinningType) -> Map {
 
 /// Copies a block of eBPF instructions
 pub fn copy_instructions(data: &[u8]) -> Result<Vec<bpf_insn>, ParseError> {
-    if !data.len().is_multiple_of(size_of::<bpf_insn>()) {
+    let (chunks, tail) = data.as_chunks::<{ size_of::<bpf_insn>() }>();
+    if !tail.is_empty() {
         return Err(ParseError::InvalidProgramCode);
     }
-    let instructions = data
-        .chunks_exact(size_of::<bpf_insn>())
+    let instructions = chunks
+        .iter()
         .map(|d| unsafe { ptr::read_unaligned(d.as_ptr().cast()) })
         .collect::<Vec<_>>();
     Ok(instructions)
@@ -1491,49 +1603,51 @@ fn get_func_and_line_info(
     offset: usize,
     rewrite_insn_off: bool,
 ) -> (FuncSecInfo, LineSecInfo, usize, usize) {
-    btf_ext
-        .map(|btf_ext| {
-            let instruction_offset = (offset / INS_SIZE) as u32;
-            let symbol_size_instructions = (symbol.size as usize / INS_SIZE) as u32;
+    btf_ext.map_or_default(|btf_ext| {
+        let instruction_offset = (offset / INS_SIZE) as u32;
+        let symbol_size_instructions = (symbol.size as usize / INS_SIZE) as u32;
 
-            let mut func_info = btf_ext.func_info.get(section.name);
-            func_info.func_info.retain_mut(|f| {
-                let retain = f.insn_off == instruction_offset;
-                if retain && rewrite_insn_off {
-                    f.insn_off = 0;
-                }
-                retain
-            });
+        let mut func_info = btf_ext.func_info.get(section.name);
+        func_info.func_info.retain_mut(|f| {
+            let retain = f.insn_off == instruction_offset;
+            if retain && rewrite_insn_off {
+                f.insn_off = 0;
+            }
+            retain
+        });
 
-            let mut line_info = btf_ext.line_info.get(section.name);
-            line_info
-                .line_info
-                .retain_mut(|l| match l.insn_off.checked_sub(instruction_offset) {
-                    None => false,
-                    Some(insn_off) => {
-                        let retain = insn_off < symbol_size_instructions;
-                        if retain && rewrite_insn_off {
-                            l.insn_off = insn_off
-                        }
-                        retain
+        let mut line_info = btf_ext.line_info.get(section.name);
+        line_info
+            .line_info
+            .retain_mut(|l| match l.insn_off.checked_sub(instruction_offset) {
+                None => false,
+                Some(insn_off) => {
+                    let retain = insn_off < symbol_size_instructions;
+                    if retain && rewrite_insn_off {
+                        l.insn_off = insn_off
                     }
-                });
-            (
-                func_info,
-                line_info,
-                btf_ext.func_info_rec_size(),
-                btf_ext.line_info_rec_size(),
-            )
-        })
-        .unwrap_or_default()
+                    retain
+                }
+            });
+        (
+            func_info,
+            line_info,
+            btf_ext.func_info_rec_size(),
+            btf_ext.line_info_rec_size(),
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use assert_matches::assert_matches;
+    use rstest::rstest;
 
     use super::*;
-    use crate::generated::{bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER, btf_ext_header};
+    use crate::{
+        btf::BtfFeature,
+        generated::{bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER, btf_ext_header},
+    };
 
     const FAKE_INS_LEN: u64 = 8;
 
@@ -1558,14 +1672,13 @@ mod tests {
     fn fake_ins() -> bpf_insn {
         bpf_insn {
             code: 0,
-            _bitfield_align_1: [],
             _bitfield_1: bpf_insn::new_bitfield_1(0, 0),
             off: 0,
             imm: 0,
         }
     }
 
-    fn fake_sym(obj: &mut Object, section_index: usize, address: u64, name: &str, size: u64) {
+    fn fake_sym(obj: &mut Object<'_>, section_index: usize, address: u64, name: &str, size: u64) {
         let idx = obj.symbol_table.len();
         obj.symbol_table.insert(
             idx + 1,
@@ -1577,6 +1690,7 @@ mod tests {
                 size,
                 is_definition: false,
                 kind: SymbolKind::Text,
+                is_weak: false,
             },
         );
         obj.symbols_by_section
@@ -1616,18 +1730,24 @@ mod tests {
         assert_matches!(Object::parse(&b"foo"[..]), Err(ParseError::ElfError(_)))
     }
 
-    #[test]
-    fn test_parse_license() {
-        assert_matches!(parse_license(b""), Err(ParseError::InvalidLicense { .. }));
-
-        assert_matches!(parse_license(b"\0"), Err(ParseError::InvalidLicense { .. }));
-
-        assert_matches!(
-            parse_license(b"GPL"),
-            Err(ParseError::MissingLicenseNullTerminator { .. })
-        );
-
-        assert_eq!(parse_license(b"GPL\0").unwrap().to_str().unwrap(), "GPL");
+    #[rstest]
+    #[case::gpl(b"GPL\0", Ok(c"GPL"))]
+    #[case::empty_license(b"\0", Ok(c""))]
+    #[case::empty_section(b"", Err(FromBytesWithNulError::NotNulTerminated))]
+    #[case::missing_terminator(b"GPL", Err(FromBytesWithNulError::NotNulTerminated))]
+    #[case::interior_nul(b"GP\0L\0", Err(FromBytesWithNulError::InteriorNul { position: 2 }))]
+    fn test_parse_license(
+        #[case] data: &[u8],
+        #[case] expected: Result<&CStr, FromBytesWithNulError>,
+    ) {
+        let result = parse_license(data).map_err(|error| match error {
+            ParseError::InvalidLicense { data: raw, source } => {
+                assert_eq!(raw, data);
+                source
+            }
+            error => panic!("unexpected license error: {error:?}"),
+        });
+        assert_eq!(result, expected);
     }
 
     #[expect(
@@ -1752,8 +1872,8 @@ mod tests {
         )
     }
 
-    fn fake_obj() -> Object {
-        Object::new(Endianness::Little, CString::new("GPL").unwrap(), None)
+    fn fake_obj() -> Object<'static> {
+        Object::new(Endianness::Little, c"GPL".into(), None)
     }
 
     #[test]
@@ -1789,7 +1909,9 @@ mod tests {
         ))
         .unwrap();
 
-        let btf = obj.fixup_and_sanitize_btf(&BtfFeatures::default()).unwrap();
+        let btf = obj
+            .fixup_and_sanitize_btf(|| Some(|_: BtfFeature| false))
+            .unwrap();
         assert!(btf.is_none());
     }
 
@@ -2046,101 +2168,71 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_parse_section_uprobe() {
+    #[rstest]
+    #[case::uprobe_plain(
+        "uprobe/foo",
+        ProgramSection::UProbe { sleepable: false, multi: false }
+    )]
+    #[case::uprobe_sleepable(
+        "uprobe.s/foo",
+        ProgramSection::UProbe { sleepable: true, multi: false }
+    )]
+    #[case::uprobe_multi(
+        "uprobe.multi/foo",
+        ProgramSection::UProbe { sleepable: false, multi: true }
+    )]
+    #[case::uprobe_multi_sleepable(
+        "uprobe.multi.s/foo",
+        ProgramSection::UProbe { sleepable: true, multi: true }
+    )]
+    #[case::uretprobe_plain(
+        "uretprobe/foo",
+        ProgramSection::URetProbe { sleepable: false, multi: false }
+    )]
+    #[case::uretprobe_sleepable(
+        "uretprobe.s/foo",
+        ProgramSection::URetProbe { sleepable: true, multi: false }
+    )]
+    #[case::uretprobe_multi(
+        "uretprobe.multi/foo",
+        ProgramSection::URetProbe { sleepable: false, multi: true }
+    )]
+    #[case::uretprobe_multi_sleepable(
+        "uretprobe.multi.s/foo",
+        ProgramSection::URetProbe { sleepable: true, multi: true }
+    )]
+    fn test_parse_section_user_probe(
+        #[case] section: &str,
+        #[case] expected_section: ProgramSection,
+    ) {
         let mut obj = fake_obj();
         fake_sym(&mut obj, 0, 0, "foo", FAKE_INS_LEN);
 
         assert_matches!(
             obj.parse_section(fake_section(
                 EbpfSectionKind::Program,
-                "uprobe/foo",
+                section,
                 bytes_of(&fake_ins()),
                 None
             )),
             Ok(())
         );
-        assert_matches!(
-            obj.programs.get("foo"),
-            Some(Program {
-                section: ProgramSection::UProbe { .. },
-                ..
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_section_uprobe_sleepable() {
-        let mut obj = fake_obj();
-        fake_sym(&mut obj, 0, 0, "foo", FAKE_INS_LEN);
-
-        assert_matches!(
-            obj.parse_section(fake_section(
-                EbpfSectionKind::Program,
-                "uprobe.s/foo",
-                bytes_of(&fake_ins()),
-                None
-            )),
-            Ok(())
-        );
-        assert_matches!(
-            obj.programs.get("foo"),
-            Some(Program {
-                section: ProgramSection::UProbe {
-                    sleepable: true,
-                    ..
+        let program = obj.programs.remove("foo").unwrap();
+        assert_matches!((program.section, expected_section),
+            (
+                ProgramSection::UProbe {
+                    sleepable: actual_sleepable,
+                    multi: actual_multi,
                 },
-                ..
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_section_uretprobe() {
-        let mut obj = fake_obj();
-        fake_sym(&mut obj, 0, 0, "foo", FAKE_INS_LEN);
-
-        assert_matches!(
-            obj.parse_section(fake_section(
-                EbpfSectionKind::Program,
-                "uretprobe/foo",
-                bytes_of(&fake_ins()),
-                None
-            )),
-            Ok(())
-        );
-        assert_matches!(
-            obj.programs.get("foo"),
-            Some(Program {
-                section: ProgramSection::URetProbe { .. },
-                ..
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_section_uretprobe_sleepable() {
-        let mut obj = fake_obj();
-        fake_sym(&mut obj, 0, 0, "foo", FAKE_INS_LEN);
-
-        assert_matches!(
-            obj.parse_section(fake_section(
-                EbpfSectionKind::Program,
-                "uretprobe.s/foo",
-                bytes_of(&fake_ins()),
-                None
-            )),
-            Ok(())
-        );
-        assert_matches!(
-            obj.programs.get("foo"),
-            Some(Program {
-                section: ProgramSection::URetProbe {
-                    sleepable: true,
-                    ..
+                ProgramSection::UProbe { sleepable, multi },
+            )
+            | (
+                ProgramSection::URetProbe {
+                    sleepable: actual_sleepable,
+                    multi: actual_multi,
                 },
-                ..
-            })
+                ProgramSection::URetProbe { sleepable, multi },
+            ) => assert_eq!((actual_sleepable, actual_multi), (sleepable, multi))
         );
     }
 
@@ -2820,6 +2912,7 @@ mod tests {
                 size: 3,
                 is_definition: true,
                 kind: SymbolKind::Data,
+                is_weak: false,
             },
         );
 
@@ -2842,8 +2935,8 @@ mod tests {
         // generated from:
         // objcopy --dump-section .BTF=test.btf ./target/bpfel-unknown-none/debug/multimap-btf.bpf.o
         // hexdump -v  -e '7/1 "0x%02X, " 1/1  " 0x%02X,\n"' test.btf
-        let data: &[u8] = if cfg!(target_endian = "little") {
-            &[
+        let data: &[u8] = cfg_select! {
+            target_endian = "little" => &[
                 0x9F, 0xEB, 0x01, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x01,
                 0x00, 0x00, 0xF0, 0x01, 0x00, 0x00, 0xCC, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -2914,9 +3007,8 @@ mod tests {
                 0x29, 0x3B, 0x00, 0x09, 0x72, 0x65, 0x74, 0x75, 0x72, 0x6E, 0x20, 0x30, 0x3B, 0x00,
                 0x63, 0x68, 0x61, 0x72, 0x00, 0x5F, 0x6C, 0x69, 0x63, 0x65, 0x6E, 0x73, 0x65, 0x00,
                 0x2E, 0x6D, 0x61, 0x70, 0x73, 0x00, 0x6C, 0x69, 0x63, 0x65, 0x6E, 0x73, 0x65, 0x00,
-            ]
-        } else {
-            &[
+            ],
+            target_endian = "big" => &[
                 0xEB, 0x9F, 0x01, 0x00, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                 0x01, 0xF0, 0x00, 0x00, 0x01, 0xF0, 0x00, 0x00, 0x01, 0xCC, 0x00, 0x00, 0x00, 0x00,
                 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00,
@@ -2987,7 +3079,7 @@ mod tests {
                 0x29, 0x3B, 0x00, 0x09, 0x72, 0x65, 0x74, 0x75, 0x72, 0x6E, 0x20, 0x30, 0x3B, 0x00,
                 0x63, 0x68, 0x61, 0x72, 0x00, 0x5F, 0x6C, 0x69, 0x63, 0x65, 0x6E, 0x73, 0x65, 0x00,
                 0x2E, 0x6D, 0x61, 0x70, 0x73, 0x00, 0x6C, 0x69, 0x63, 0x65, 0x6E, 0x73, 0x65, 0x00,
-            ]
+            ],
         };
 
         let btf_section = fake_section(EbpfSectionKind::Btf, ".BTF", data, None);
