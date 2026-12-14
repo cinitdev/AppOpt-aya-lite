@@ -2,12 +2,12 @@
 use std::{
     collections::BTreeMap,
     error::Error,
-    ffi::{CStr, CString},
+    ffi::CStr,
     fmt::Display,
     fs::{self, File},
     io::{self, BufRead, BufReader},
     mem,
-    num::ParseIntError,
+    num::{NonZeroU32, NonZeroUsize, ParseIntError},
     os::fd::{AsFd as _, BorrowedFd},
     path::Path,
     ptr, slice,
@@ -16,8 +16,7 @@ use std::{
 
 use aya_obj::generated::{TC_H_MAJ_MASK, TC_H_MIN_MASK};
 use libc::{
-    _SC_PAGESIZE, MAP_FAILED, MAP_PRIVATE, PROT_READ, c_int, c_void, if_nametoindex, off_t,
-    sysconf, uname, utsname,
+    _SC_PAGESIZE, MAP_FAILED, MAP_PRIVATE, PROT_READ, c_int, c_void, off_t, sysconf, uname, utsname,
 };
 use log::warn;
 
@@ -27,7 +26,8 @@ use crate::{
 };
 
 /// Represents a kernel version, in major.minor.release version.
-// Adapted from https://docs.rs/procfs/latest/procfs/sys/kernel/struct.Version.html.
+// Adapted from procfs 0.15.1:
+// https://github.com/eminence/procfs/blob/16ccc15aa/src/sys/kernel/mod.rs#L17-L70
 #[derive(Debug, Copy, Clone, Eq, PartialEq, PartialOrd)]
 pub struct KernelVersion {
     pub(crate) major: u8,
@@ -100,18 +100,18 @@ impl KernelVersion {
         // backports were done to cap the patch version
         let max_patch = match (major, minor) {
             // On 4.4 + 4.9, any patch 257 or above was hardcoded to 255.
-            // See: https://github.com/torvalds/linux/commit/a15813a +
-            // https://github.com/torvalds/linux/commit/42efb098
+            // See: https://github.com/torvalds/linux/commit/a15813a88 +
+            // https://github.com/torvalds/linux/commit/42efb098c
             (4, 4 | 9) => 257,
             // On 4.14, any patch 252 or above was hardcoded to 255.
-            // See: https://github.com/torvalds/linux/commit/e131e0e
+            // See: https://github.com/torvalds/linux/commit/e131e0e88
             (4, 14) => 252,
             // On 4.19, any patch 222 or above was hardcoded to 255.
-            // See: https://github.com/torvalds/linux/commit/a256aac
+            // See: https://github.com/torvalds/linux/commit/a256aac5b
             (4, 19) => 222,
             // For other kernels (i.e., newer LTS kernels as other
             // ones won't reach 255+ patches) clamp it to 255. See:
-            // https://github.com/torvalds/linux/commit/9b82f13e
+            // https://github.com/torvalds/linux/commit/9b82f13e7
             _ => 255,
         };
 
@@ -125,7 +125,7 @@ impl KernelVersion {
     }
 
     // These (get_ubuntu_kernel_version, parse_ubuntu_kernel_version, read_ubuntu_kernel_version_file)
-    // are ported from https://github.com/torvalds/linux/blob/3f01e9f/tools/lib/bpf/libbpf_probes.c#L21-L101.
+    // are ported from https://github.com/torvalds/linux/blob/3f01e9fed/tools/lib/bpf/libbpf_probes.c#L21-L101.
     fn get_ubuntu_kernel_version() -> Result<Option<Self>, CurrentKernelVersionError> {
         let content = Self::read_ubuntu_kernel_version_file()?;
         content
@@ -169,8 +169,23 @@ impl KernelVersion {
         // terminated by a null byte ('\0').
         let s = unsafe { CStr::from_ptr(info.version.as_ptr()) };
         let s = s.to_str()?;
+        Self::parse_debian_kernel_version(s)
+    }
+
+    fn parse_debian_kernel_version(s: &str) -> Result<Option<Self>, CurrentKernelVersionError> {
         let Some((_prefix, kernel_version_string)) = s.split_once("Debian ") else {
             return Ok(None);
+        };
+        // The package version may start with an epoch, as on Raspberry Pi OS
+        // ("Debian 1:6.18.50-1+rpt1"): the kernel version follows the colon.
+        let kernel_version_string = if let Some((epoch, rest)) =
+            kernel_version_string.split_once(':')
+            && !epoch.is_empty()
+            && epoch.bytes().all(|b| b.is_ascii_digit())
+        {
+            rest
+        } else {
+            kernel_version_string
         };
         Self::parse_kernel_version_string(kernel_version_string).map(Some)
     }
@@ -224,28 +239,35 @@ pub fn online_cpus() -> Result<Vec<u32>, (&'static str, io::Error)> {
     read_cpu_ranges(ONLINE_CPUS)
 }
 
-/// Get the number of possible cpus.
+/// Returns the number of possible CPUs.
 ///
 /// See `/sys/devices/system/cpu/possible`.
-pub fn nr_cpus() -> Result<usize, (&'static str, io::Error)> {
+pub fn nr_cpus() -> Result<NonZeroU32, (&'static str, io::Error)> {
     const POSSIBLE_CPUS: &str = "/sys/devices/system/cpu/possible";
 
     thread_local! {
         // TODO(https://github.com/rust-lang/rust/issues/109737): Use
         // `std::cell::OnceCell` when `get_or_try_init` is stabilized.
-        static CACHE: once_cell::unsync::OnceCell<usize> = const { once_cell::unsync::OnceCell::new() };
+        static CACHE: once_cell::unsync::OnceCell<NonZeroU32> = const { once_cell::unsync::OnceCell::new() };
     }
     CACHE.with(|cell| {
         // TODO(https://github.com/rust-lang/rust/issues/109737): Replace `once_cell` with
         // `std::cell::OnceCell`.
         cell.get_or_try_init(|| {
             // error: unsupported operation: `open` not available when isolation is enabled
-            if cfg!(miri) {
+            let cpus = if cfg!(miri) {
                 parse_cpu_ranges("0-3").map_err(|error| (POSSIBLE_CPUS, error))
             } else {
                 read_cpu_ranges(POSSIBLE_CPUS)
-            }
-            .map(|cpus| cpus.len())
+            }?;
+            NonZeroUsize::try_from(cpus.len())
+                .and_then(NonZeroU32::try_from)
+                .map_err(|err| {
+                    (
+                        POSSIBLE_CPUS,
+                        io::Error::new(io::ErrorKind::InvalidData, err),
+                    )
+                })
         })
         .copied()
     })
@@ -275,6 +297,9 @@ fn parse_cpu_ranges(data: &str) -> Result<Vec<u32>, io::Error> {
                     end?
                 }
             };
+            if start > end {
+                return Err(range);
+            }
             Ok(start..=end)
         })
         .try_fold(Vec::new(), |mut cpus, range| {
@@ -356,17 +381,6 @@ pub fn syscall_prefix() -> Result<&'static str, io::Error> {
         }
     }
     Err(io::ErrorKind::NotFound.into())
-}
-
-pub(crate) fn ifindex_from_ifname(if_name: &str) -> Result<u32, io::Error> {
-    let c_str_if_name = CString::new(if_name)?;
-    let c_if_name = c_str_if_name.as_ptr();
-    // Safety: libc wrapper
-    let if_index = unsafe { if_nametoindex(c_if_name) };
-    if if_index == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(if_index)
 }
 
 pub(crate) const fn tc_handler_make(major: u32, minor: u32) -> u32 {
@@ -479,6 +493,10 @@ impl MMap {
     /// Maps the file at `path` for reading, using `mmap` with `MAP_PRIVATE`.
     pub(crate) fn map_copy_read_only(path: &Path) -> Result<Self, io::Error> {
         let file = File::open(path)?;
+        Self::map_file_copy_read_only(&file)
+    }
+
+    pub(crate) fn map_file_copy_read_only(file: &File) -> Result<Self, io::Error> {
         Self::new(
             file.as_fd(),
             file.metadata()?.len().try_into().map_err(|e| {
@@ -516,47 +534,100 @@ impl Drop for MMap {
 #[cfg(test)]
 mod tests {
     use assert_matches::assert_matches;
+    use rstest::rstest;
 
     use super::*;
 
-    #[test]
-    fn test_parse_kernel_version_string() {
-        // cat /proc/version_signature on Proxmox VE 8.1.4.
-        assert_matches!(KernelVersion::parse_ubuntu_kernel_version(""), Err(CurrentKernelVersionError::ParseError(s)) if s.is_empty());
-        // cat /proc/version_signature on Ubuntu 22.04.
-        assert_matches!(KernelVersion::parse_ubuntu_kernel_version( "Ubuntu 5.15.0-82.91-generic 5.15.111"), Ok(Some(kernel_version)) => {
-            assert_eq!(kernel_version, KernelVersion::new(5, 15, 111))
-        });
-        // WSL.
-        assert_matches!(KernelVersion::parse_kernel_version_string("5.15.90.1-microsoft-standard-WSL2"), Ok(kernel_version) => {
-            assert_eq!(kernel_version, KernelVersion::new(5, 15, 90))
-        });
-        // uname -r on Fedora.
-        assert_matches!(KernelVersion::parse_kernel_version_string("6.3.11-200.fc38.x86_64"), Ok(kernel_version) => {
-            assert_eq!(kernel_version, KernelVersion::new(6, 3, 11))
+    #[rstest]
+    // WSL.
+    #[case::wsl("5.15.90.1-microsoft-standard-WSL2", KernelVersion::new(5, 15, 90))]
+    // uname -r on Fedora.
+    #[case::fedora("6.3.11-200.fc38.x86_64", KernelVersion::new(6, 3, 11))]
+    fn test_parse_kernel_version_string(#[case] data: &str, #[case] expected: KernelVersion) {
+        assert_matches!(KernelVersion::parse_kernel_version_string(data), Ok(kernel_version) => {
+            assert_eq!(kernel_version, expected)
         });
     }
 
-    #[test]
-    fn test_parse_online_cpus() {
-        assert_eq!(parse_cpu_ranges("0").unwrap(), vec![0]);
-        assert_eq!(parse_cpu_ranges("0,1").unwrap(), vec![0, 1]);
-        assert_eq!(parse_cpu_ranges("0,1,2").unwrap(), vec![0, 1, 2]);
-        assert_eq!(
-            parse_cpu_ranges("0-7").unwrap(),
-            (0..=7).collect::<Vec<_>>()
+    #[rstest]
+    // cat /proc/version_signature on Ubuntu 22.04.
+    #[case::ubuntu_22_04("Ubuntu 5.15.0-82.91-generic 5.15.111", KernelVersion::new(5, 15, 111))]
+    fn test_parse_ubuntu_kernel_version(#[case] data: &str, #[case] expected: KernelVersion) {
+        assert_matches!(KernelVersion::parse_ubuntu_kernel_version(data), Ok(Some(kernel_version)) => {
+            assert_eq!(kernel_version, expected)
+        });
+    }
+
+    #[rstest]
+    // cat /proc/version_signature on Proxmox VE 8.1.4.
+    #[case::proxmox_ve_8_1_4("")]
+    fn test_parse_invalid_ubuntu_kernel_version(#[case] data: &str) {
+        assert_matches!(KernelVersion::parse_ubuntu_kernel_version(data), Err(CurrentKernelVersionError::ParseError(s)) if s == data);
+    }
+
+    #[rstest]
+    // uname -v on Debian 12.
+    #[case::debian_12(
+        "#1 SMP PREEMPT_DYNAMIC Debian 6.1.187-1 (2026-09-07)",
+        Some(KernelVersion::new(6, 1, 187))
+    )]
+    // uname -v on Debian 13 with a backports kernel.
+    #[case::debian_13_backports(
+        "#1 SMP PREEMPT_DYNAMIC Debian 7.1.13-1~bpo13+1 (2026-09-15)",
+        Some(KernelVersion::new(7, 1, 13))
+    )]
+    // uname -v on Raspberry Pi OS, whose kernel package version has an epoch.
+    #[case::raspberry_pi_os_epoch(
+        "#1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11)",
+        Some(KernelVersion::new(6, 18, 50))
+    )]
+    // A colon after the version, as in a time, is not an epoch.
+    #[case::timestamp_colon(
+        "#1 SMP Debian 6.1.187-1 Wed Sep  2 14:29:37 UTC 2026",
+        Some(KernelVersion::new(6, 1, 187))
+    )]
+    // uname -v on Ubuntu 26.04: not a Debian version string.
+    #[case::not_debian_ubuntu_26_04(
+        "#34-Ubuntu SMP PREEMPT_DYNAMIC Wed Sep  2 14:29:37 UTC 2026",
+        None
+    )]
+    fn test_parse_debian_kernel_version(
+        #[case] data: &str,
+        #[case] expected: Option<KernelVersion>,
+    ) {
+        assert_matches!(KernelVersion::parse_debian_kernel_version(data), Ok(kernel_version) => {
+            assert_eq!(kernel_version, expected)
+        });
+    }
+
+    #[rstest]
+    // An epoch has at least one digit.
+    #[case::empty_epoch("#1 SMP PREEMPT Debian :6.18.50-1+rpt1 (2026-09-11)")]
+    fn test_parse_invalid_debian_kernel_version(#[case] data: &str) {
+        assert_matches!(
+            KernelVersion::parse_debian_kernel_version(data),
+            Err(CurrentKernelVersionError::ParseError(_))
         );
+    }
+
+    #[rstest]
+    #[case::single("0", &[0])]
+    #[case::pair("0,1", &[0, 1])]
+    #[case::list("0,1,2", &[0, 1, 2])]
+    #[case::range("0-7", &[0, 1, 2, 3, 4, 5, 6, 7])]
+    #[case::adjacent_ranges("0-3,4-7", &[0, 1, 2, 3, 4, 5, 6, 7])]
+    #[case::range_and_list("0-5,6,7", &[0, 1, 2, 3, 4, 5, 6, 7])]
+    #[case::sparse("0,2-3", &[0, 2, 3])]
+    fn test_parse_cpu_ranges(#[case] data: &str, #[case] expected: &[u32]) {
+        assert_eq!(parse_cpu_ranges(data).unwrap(), expected);
+    }
+
+    #[rstest]
+    fn test_parse_invalid_cpu_ranges(#[values("", "0-1,2-", "foo", "3-1", "0,3-1")] data: &str) {
         assert_eq!(
-            parse_cpu_ranges("0-3,4-7").unwrap(),
-            (0..=7).collect::<Vec<_>>()
+            parse_cpu_ranges(data).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
         );
-        assert_eq!(
-            parse_cpu_ranges("0-5,6,7").unwrap(),
-            (0..=7).collect::<Vec<_>>()
-        );
-        assert_matches!(parse_cpu_ranges(""), Err(_));
-        assert_matches!(parse_cpu_ranges("0-1,2-"), Err(_));
-        assert_matches!(parse_cpu_ranges("foo"), Err(_));
     }
 
     #[test]
