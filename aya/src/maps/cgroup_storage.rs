@@ -22,9 +22,13 @@ unsafe impl Pod for bpf_cgroup_storage_key {}
 
 /// A key into a [`CgroupStorage`] or [`PerCpuCgroupStorage`] map.
 ///
-/// The kernel keys cgroup storage entries by the cgroup inode id and the attach
-/// type of the program that created them. Only this isolated key layout is
-/// supported; the shared `u64` cgroup-inode-id key added in Linux 5.9 is not.
+/// The kernel keys cgroup storage entries by the cgroup id and the attach type
+/// of the program that created them. Only this isolated key layout is
+/// supported; the shared `u64` cgroup id key added in Linux 5.9 is not.
+///
+/// The cgroup id is the one `bpf_get_current_cgroup_id` returns in eBPF
+/// programs. In user space, it is the 64-bit handle `name_to_handle_at` returns
+/// for the cgroup's directory in the cgroup v2 hierarchy.
 #[derive(Clone, Copy, Debug)]
 pub struct CgroupStorageKey {
     cgroup_inode_id: u64,
@@ -32,7 +36,7 @@ pub struct CgroupStorageKey {
 }
 
 impl CgroupStorageKey {
-    /// Creates a key from a cgroup inode id and a program attach type.
+    /// Creates a key from a cgroup id and a program attach type.
     pub const fn new(cgroup_inode_id: u64, attach_type: u32) -> Self {
         Self {
             cgroup_inode_id,
@@ -63,7 +67,10 @@ impl CgroupStorageKey {
 /// # Minimum kernel version
 ///
 /// The minimum kernel version required to use this feature is 4.19.
-#[deprecated = "use the `BPF_MAP_TYPE_CGRP_STORAGE` map type, available since Linux 6.2"]
+#[deprecated(
+    since = "0.14.0",
+    note = "use the `BPF_MAP_TYPE_CGRP_STORAGE` map type, available since Linux 6.2"
+)]
 #[doc(alias = "BPF_MAP_TYPE_CGROUP_STORAGE")]
 #[derive(Debug)]
 pub struct CgroupStorage<T, V: Pod> {
@@ -93,18 +100,8 @@ impl<T: BorrowMut<MapData>, V: Pod> CgroupStorage<T, V> {
     ///
     /// Only existing entries can be updated; the kernel returns `ENOENT` for a
     /// cgroup that has no attached program using this map.
-    pub fn insert(
-        &mut self,
-        key: CgroupStorageKey,
-        value: impl Borrow<V>,
-        flags: u64,
-    ) -> Result<(), MapError> {
-        hash_map::insert(
-            self.inner.borrow_mut(),
-            &key.to_kernel(),
-            value.borrow(),
-            flags,
-        )
+    pub fn insert(&mut self, key: CgroupStorageKey, value: &V, flags: u64) -> Result<(), MapError> {
+        hash_map::insert(self.inner.borrow_mut(), &key.to_kernel(), value, flags)
     }
 }
 
@@ -116,7 +113,10 @@ impl<T: BorrowMut<MapData>, V: Pod> CgroupStorage<T, V> {
 /// # Minimum kernel version
 ///
 /// The minimum kernel version required to use this feature is 4.20.
-#[deprecated = "use the `BPF_MAP_TYPE_CGRP_STORAGE` map type, available since Linux 6.2"]
+#[deprecated(
+    since = "0.14.0",
+    note = "use the `BPF_MAP_TYPE_CGRP_STORAGE` map type, available since Linux 6.2"
+)]
 #[doc(alias = "BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE")]
 #[derive(Debug)]
 pub struct PerCpuCgroupStorage<T, V: Pod> {
