@@ -1,6 +1,6 @@
 use std::{
     borrow::{Cow, ToOwned as _},
-    collections::BTreeMap,
+    collections::{BTreeMap, hash_map::Entry},
     format,
     num::ParseIntError,
     ops::Bound::Included,
@@ -88,16 +88,18 @@ enum RelocationError {
     },
 
     /// Invalid access string
-    #[error("invalid access string `{spec}` for type `{}`: {error}", err_type_name(.type_name))]
+    #[error(
+        "invalid access string `{spec}` at `{access_path}`: {error} (index {index}, length {len})"
+    )]
     InvalidAccessIndex {
-        /// The type name
-        type_name: Option<String>,
+        /// The path to the indexed container
+        access_path: String,
         /// The access string
         spec: String,
         /// The index
         index: usize,
-        /// The max index
-        max_index: usize,
+        /// The number of elements in the indexed container
+        len: usize,
         /// The error message
         error: &'static str,
     },
@@ -215,13 +217,14 @@ impl Relocation {
     }
 }
 
-impl Object {
+impl Object<'_> {
     /// Relocates programs inside this object file with loaded BTF info.
     pub fn relocate_btf(&mut self, target_btf: &Btf) -> Result<(), BtfRelocationError> {
         let (Some(local_btf), Some(btf_ext)) = (&self.btf, &self.btf_ext) else {
             return Ok(());
         };
 
+        let mut kind_indexes = HashMap::new();
         let mut candidates_cache = HashMap::<u32, Vec<Candidate<'_>>>::new();
         for (sec_name_off, relos) in btf_ext.relocations() {
             let section_name =
@@ -246,6 +249,7 @@ impl Object {
                 relos,
                 local_btf,
                 target_btf,
+                &mut kind_indexes,
                 &mut candidates_cache,
             ) {
                 Ok(()) => {}
@@ -298,11 +302,19 @@ fn relocate_btf_functions<'target>(
     relos: &[Relocation],
     local_btf: &Btf,
     target_btf: &'target Btf,
+    kind_indexes: &mut CandidateIndexes<'target>,
     candidates_cache: &mut HashMap<u32, Vec<Candidate<'target>>>,
 ) -> Result<(), RelocationError> {
     let mut last_function_opt: Option<&mut Function> = None;
 
     for rel in relos {
+        let Relocation {
+            kind,
+            ins_offset,
+            type_id,
+            access_str_offset,
+            number,
+        } = *rel;
         let function = match last_function_opt.take() {
             Some(func) if is_relocation_inside_function(section_index, func, rel) => func,
             _ => function_by_relocation(section_index, functions, rel)
@@ -310,40 +322,44 @@ fn relocate_btf_functions<'target>(
         };
 
         let instructions = &mut function.instructions;
-        let ins_index = (rel.ins_offset - function.section_offset) / size_of::<bpf_insn>();
+        let ins_index = (ins_offset - function.section_offset) / size_of::<bpf_insn>();
         if ins_index >= instructions.len() {
             return Err(RelocationError::InvalidInstructionIndex {
                 index: ins_index,
                 num_instructions: instructions.len(),
-                relocation_number: rel.number,
+                relocation_number: number,
             });
         }
 
-        let local_ty = local_btf.type_by_id(rel.type_id)?;
+        let local_ty = local_btf.type_by_id(type_id)?;
         let local_name = &*local_btf.type_name(local_ty)?;
-        let access_str = &*local_btf.string_at(rel.access_str_offset)?;
-        let local_spec = AccessSpec::new(local_btf, rel.type_id, access_str, *rel)?;
+        let access_str = &*local_btf.string_at(access_str_offset)?;
+        let local_spec = AccessSpec::new(local_btf, type_id, access_str, *rel)?;
 
-        let matches = if matches!(rel.kind, RelocationKind::TypeIdLocal) {
+        let matches = if matches!(kind, RelocationKind::TypeIdLocal) {
             // we don't need to look at target types to relocate this value
             Vec::new()
         } else {
-            let candidates = if let Some(cands) = candidates_cache.get(&rel.type_id) {
-                cands
-            } else {
-                candidates_cache.insert(
-                    rel.type_id,
-                    find_candidates(local_ty, local_name, target_btf)?,
-                );
-                candidates_cache.get(&rel.type_id).unwrap()
+            let candidates = match candidates_cache.entry(type_id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let candidates =
+                        find_candidates(local_ty, local_name, target_btf, kind_indexes)?;
+                    entry.insert(candidates)
+                }
             };
 
             let mut matches = Vec::new();
-            for candidate in candidates {
+            for candidate in candidates.iter() {
+                let Candidate {
+                    name,
+                    btf: _,
+                    type_id: _,
+                } = candidate;
                 if let Some(candidate_spec) = match_candidate(&local_spec, candidate)? {
                     let comp_rel =
                         ComputedRelocation::new(rel, &local_spec, Some(&candidate_spec))?;
-                    matches.push((candidate.name.clone(), candidate_spec, comp_rel));
+                    matches.push((name.as_ref(), candidate_spec, comp_rel));
                 }
             }
 
@@ -364,14 +380,13 @@ fn relocate_btf_functions<'target>(
             let conflicts = matches
                 .filter_map(|(cand_name, cand_spec, cand_comp_rel)| {
                     if cand_spec.bit_offset != target_spec.bit_offset {
-                        return Some(cand_name);
+                        return Some(cand_name.to_string());
                     } else if let (Some(cand_comp_rel_target), Some(target_comp_rel_target)) = (
                         cand_comp_rel.target.as_ref(),
                         target_comp_rel.target.as_ref(),
-                    ) {
-                        if cand_comp_rel_target.value != target_comp_rel_target.value {
-                            return Some(cand_name);
-                        }
+                    ) && cand_comp_rel_target.value != target_comp_rel_target.value
+                    {
+                        return Some(cand_name.to_string());
                     }
 
                     None
@@ -398,10 +413,53 @@ fn flavorless_name(name: &str) -> &str {
     name.split_once("___").map_or(name, |x| x.0)
 }
 
+// Whether an array access may go past the declared element count.
+fn is_flex_array(btf: &Btf, array_len: u32, parent: &Accessor) -> Result<bool, BtfError> {
+    // A zero-length array is a flexible array member, whose real length is only known at runtime,
+    // when it is the last field of its parent struct; anywhere else it holds no elements at all.
+    if array_len != 0 {
+        return Ok(false);
+    }
+    let Accessor {
+        type_id,
+        index,
+        name: _,
+    } = parent;
+    let parent_ty = btf.type_by_id(*type_id)?;
+    Ok(match parent_ty {
+        BtfType::Struct(s) => *index == s.members.len() - 1,
+        _ => false,
+    })
+}
+
+type CandidatesByName<'a> = HashMap<Cow<'a, str>, Vec<Candidate<'a>>>;
+type CandidateIndexes<'a> = HashMap<u32, CandidatesByName<'a>>;
+
+fn index_candidates(target_btf: &Btf, kind: BtfKind) -> Result<CandidatesByName<'_>, BtfError> {
+    let mut names = CandidatesByName::new();
+    for (type_id, ty) in target_btf.types().enumerate() {
+        if ty.kind() != kind {
+            continue;
+        }
+        let name = target_btf.type_name(ty)?;
+        let key = match &name {
+            Cow::Borrowed(name) => Cow::Borrowed(flavorless_name(name)),
+            Cow::Owned(name) => Cow::Owned(flavorless_name(name).to_owned()),
+        };
+        names.entry(key).or_default().push(Candidate {
+            name,
+            btf: target_btf,
+            type_id: type_id as u32,
+        });
+    }
+    Ok(names)
+}
+
 fn find_candidates<'target>(
     local_ty: &BtfType,
     local_name: &str,
     target_btf: &'target Btf,
+    kind_indexes: &mut CandidateIndexes<'target>,
 ) -> Result<Vec<Candidate<'target>>, BtfError> {
     let mut candidates = Vec::new();
     let local_name = flavorless_name(local_name);
@@ -421,21 +479,27 @@ fn find_candidates<'target>(
         })
     );
 
-    for (type_id, ty) in target_btf.types().enumerate().filter(|(_, ty)| {
-        let candidate_kind = ty.kind();
-        candidate_kind == local_kind || (allow_enum_match && candidate_kind == BtfKind::Enum64)
-    }) {
-        let name = &*target_btf.type_name(ty)?;
-        if local_name != flavorless_name(name) {
-            continue;
+    let enum_kind = allow_enum_match.then_some(BtfKind::Enum64);
+    for kind in std::iter::once(local_kind).chain(enum_kind) {
+        let names = match kind_indexes.entry(kind as u32) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let index = index_candidates(target_btf, kind)?;
+                entry.insert(index)
+            }
+        };
+        if let Some(matches) = names.get(local_name) {
+            candidates.extend(matches.iter().cloned());
         }
-
-        candidates.push(Candidate {
-            name: name.to_owned(),
-            btf: target_btf,
-            _ty: ty,
-            type_id: type_id as u32,
-        });
+    }
+    if allow_enum_match {
+        candidates.sort_unstable_by_key(
+            |Candidate {
+                 name: _,
+                 btf: _,
+                 type_id,
+             }| *type_id,
+        );
     }
 
     Ok(candidates)
@@ -445,9 +509,10 @@ fn match_candidate<'target>(
     local_spec: &AccessSpec<'_>,
     candidate: &'target Candidate<'_>,
 ) -> Result<Option<AccessSpec<'target>>, RelocationError> {
+    let Candidate { name, btf, type_id } = candidate;
     let mut target_spec = AccessSpec {
-        btf: candidate.btf,
-        root_type_id: candidate.type_id,
+        btf,
+        root_type_id: *type_id,
         relocation: local_spec.relocation,
         parts: Vec::new(),
         accessors: Vec::new(),
@@ -459,26 +524,21 @@ fn match_candidate<'target>(
         | RelocationKind::TypeIdTarget
         | RelocationKind::TypeExists
         | RelocationKind::TypeSize => {
-            if types_are_compatible(
-                local_spec.btf,
-                local_spec.root_type_id,
-                candidate.btf,
-                candidate.type_id,
-            )? {
+            if types_are_compatible(local_spec.btf, local_spec.root_type_id, btf, *type_id)? {
                 Ok(Some(target_spec))
             } else {
                 Ok(None)
             }
         }
         RelocationKind::EnumVariantExists | RelocationKind::EnumVariantValue => {
-            let target_id = candidate.btf.resolve_type(candidate.type_id)?;
+            let target_id = btf.resolve_type(*type_id)?;
 
             let match_enum = |iterator: &mut dyn Iterator<Item = u32>| {
                 // the first accessor is guaranteed to have a name by construction
                 let local_variant_name = local_spec.accessors[0].name.as_ref().unwrap();
 
                 for (index, name_offset) in iterator.enumerate() {
-                    let target_variant_name = candidate.btf.string_at(name_offset)?;
+                    let target_variant_name = btf.string_at(name_offset)?;
                     if flavorless_name(local_variant_name) == flavorless_name(&target_variant_name)
                     {
                         target_spec.parts.push(index);
@@ -493,7 +553,7 @@ fn match_candidate<'target>(
                 Ok(None)
             };
 
-            match candidate.btf.type_by_id(target_id)? {
+            match btf.type_by_id(target_id)? {
                 BtfType::Enum(en) => {
                     match_enum(&mut en.variants.iter().map(|member| member.name_offset))
                 }
@@ -517,16 +577,16 @@ fn match_candidate<'target>(
         | RelocationKind::FieldSigned
         | RelocationKind::FieldLShift64
         | RelocationKind::FieldRShift64 => {
-            let mut target_id = candidate.type_id;
-            for (i, accessor) in local_spec.accessors.iter().enumerate() {
-                target_id = candidate.btf.resolve_type(target_id)?;
+            let mut target_id = *type_id;
+            for accessor in &local_spec.accessors {
+                target_id = btf.resolve_type(target_id)?;
 
                 if accessor.name.is_some() {
                     if let Some(next_id) = match_member(
                         local_spec.btf,
                         local_spec,
                         accessor,
-                        candidate.btf,
+                        btf,
                         target_id,
                         &mut target_spec,
                     )? {
@@ -535,32 +595,23 @@ fn match_candidate<'target>(
                         return Ok(None);
                     }
                 } else {
-                    // i = 0 is the base struct. for i > 0, we need to potentially do bounds checking
-                    if i > 0 {
-                        let target_ty = candidate.btf.type_by_id(target_id)?;
+                    // The root has no parent; subsequent unnamed accessors index arrays.
+                    if let Some(parent) = target_spec.accessors.last() {
+                        let target_ty = btf.type_by_id(target_id)?;
                         let BtfType::Array(Array { array, .. }) = target_ty else {
                             return Ok(None);
                         };
 
-                        let var_len = array.len == 0 && {
-                            // an array is potentially variable length if it's the last field
-                            // of the parent struct and has 0 elements
-                            let parent = target_spec.accessors.last().unwrap();
-                            let parent_ty = candidate.btf.type_by_id(parent.type_id)?;
-                            match parent_ty {
-                                BtfType::Struct(s) => parent.index == s.members.len() - 1,
-                                _ => false,
-                            }
-                        };
-                        if !var_len && accessor.index >= array.len as usize {
+                        let is_flex = is_flex_array(btf, array.len, parent)?;
+                        if !is_flex && accessor.index >= array.len as usize {
                             return Ok(None);
                         }
-                        target_id = candidate.btf.resolve_type(array.element_type)?;
+                        target_id = btf.resolve_type(array.element_type)?;
                     }
 
                     if target_spec.parts.len() == MAX_SPEC_LEN {
                         return Err(RelocationError::MaximumNestingLevelReached {
-                            type_name: Some(candidate.name.clone()),
+                            type_name: Some(name.to_string()),
                         });
                     }
 
@@ -570,8 +621,7 @@ fn match_candidate<'target>(
                         type_id: target_id,
                         name: None,
                     });
-                    target_spec.bit_offset +=
-                        accessor.index * candidate.btf.type_size(target_id)? * 8;
+                    target_spec.bit_offset += accessor.index * btf.type_size(target_id)? * 8;
                 }
             }
             Ok(Some(target_spec))
@@ -684,6 +734,7 @@ impl<'a> AccessSpec<'a> {
 
         let mut type_id = btf.resolve_type(root_type_id)?;
         let ty = btf.type_by_id(type_id)?;
+        let root = (type_id, ty);
 
         let spec = match relocation.kind {
             RelocationKind::TypeIdLocal
@@ -751,10 +802,10 @@ impl<'a> AccessSpec<'a> {
                 };
                 let name_offset =
                     name_offset.ok_or_else(|| RelocationError::InvalidAccessIndex {
-                        type_name: btf.err_type_name(ty),
+                        access_path: access_path(btf, root, []),
                         spec: spec.to_string(),
                         index,
-                        max_index: n_variants,
+                        len: n_variants,
                         error: "tried to access nonexistent enum variant",
                     })?;
                 let name = btf.string_at(name_offset)?;
@@ -780,25 +831,32 @@ impl<'a> AccessSpec<'a> {
             | RelocationKind::FieldSigned
             | RelocationKind::FieldLShift64
             | RelocationKind::FieldRShift64 => {
-                let mut accessors = vec![Accessor {
+                // Keep the current accessor separate so array accesses always have a parent.
+                let mut accessor = Accessor {
                     type_id,
                     index: parts[0],
                     name: None,
-                }];
-                let mut bit_offset = accessors[0].index * btf.type_size(type_id)?;
+                };
+                let mut accessors = Vec::new();
+                let size = btf.type_size(type_id)?;
+                let mut bit_offset = accessor.index * size;
                 for index in parts.iter().skip(1).copied() {
                     type_id = btf.resolve_type(type_id)?;
                     let ty = btf.type_by_id(type_id)?;
 
-                    match ty {
+                    let next_accessor = match ty {
                         BtfType::Struct(Struct { members, .. })
                         | BtfType::Union(Union { members, .. }) => {
                             if index >= members.len() {
                                 return Err(RelocationError::InvalidAccessIndex {
-                                    type_name: btf.err_type_name(ty),
+                                    access_path: access_path(
+                                        btf,
+                                        root,
+                                        accessors.iter().chain([&accessor]),
+                                    ),
                                     spec: spec.to_string(),
                                     index,
-                                    max_index: members.len(),
+                                    len: members.len(),
                                     error: "out of bounds struct or union access",
                                 });
                             }
@@ -806,45 +864,44 @@ impl<'a> AccessSpec<'a> {
                             let member = &members[index];
                             bit_offset += ty.member_bit_offset(member).unwrap();
 
-                            if member.name_offset != 0 {
-                                accessors.push(Accessor {
+                            let next_accessor = if member.name_offset != 0 {
+                                let name = btf.string_at(member.name_offset)?;
+                                Some(Accessor {
                                     type_id,
                                     index,
-                                    name: Some(btf.string_at(member.name_offset)?.to_string()),
-                                });
-                            }
+                                    name: Some(name.to_string()),
+                                })
+                            } else {
+                                None
+                            };
 
                             type_id = member.btf_type;
+                            next_accessor
                         }
 
                         BtfType::Array(Array { array, .. }) => {
                             type_id = btf.resolve_type(array.element_type)?;
-                            let var_len = array.len == 0 && {
-                                // an array is potentially variable length if it's the last field
-                                // of the parent struct and has 0 elements
-                                let parent = accessors.last().unwrap();
-                                let parent_ty = btf.type_by_id(parent.type_id)?;
-                                match parent_ty {
-                                    BtfType::Struct(s) => index == s.members.len() - 1,
-                                    _ => false,
-                                }
-                            };
-                            if !var_len && index >= array.len as usize {
+                            let is_flex = is_flex_array(btf, array.len, &accessor)?;
+                            if !is_flex && index >= array.len as usize {
                                 return Err(RelocationError::InvalidAccessIndex {
-                                    type_name: btf.err_type_name(ty),
+                                    access_path: access_path(
+                                        btf,
+                                        root,
+                                        accessors.iter().chain([&accessor]),
+                                    ),
                                     spec: spec.to_string(),
                                     index,
-                                    max_index: array.len as usize,
+                                    len: array.len as usize,
                                     error: "array index out of bounds",
                                 });
                             }
-                            accessors.push(Accessor {
+                            let size = btf.type_size(type_id)?;
+                            bit_offset += index * size * 8;
+                            Some(Accessor {
                                 type_id,
                                 index,
                                 name: None,
-                            });
-                            let size = btf.type_size(type_id)?;
-                            bit_offset += index * size * 8;
+                            })
                         }
                         rel_kind => {
                             return Err(RelocationError::InvalidRelocationKindForType {
@@ -854,8 +911,13 @@ impl<'a> AccessSpec<'a> {
                                 error: "field relocation on a type that doesn't have fields",
                             });
                         }
+                    };
+                    if let Some(next_accessor) = next_accessor {
+                        accessors.push(accessor);
+                        accessor = next_accessor;
                     }
                 }
+                accessors.push(accessor);
 
                 AccessSpec {
                     btf,
@@ -879,11 +941,42 @@ struct Accessor {
     name: Option<String>,
 }
 
-#[derive(Debug)]
+fn access_path<'a>(
+    btf: &Btf,
+    (type_id, ty): (u32, &BtfType),
+    accessors: impl IntoIterator<Item = &'a Accessor>,
+) -> String {
+    let mut path = btf
+        .err_type_name(ty)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("<{:?} #{type_id}>", ty.kind()));
+    for (position, accessor) in accessors.into_iter().enumerate() {
+        let Accessor {
+            type_id: _,
+            index,
+            name,
+        } = accessor;
+        match name {
+            Some(name) => {
+                path.push('.');
+                path.push_str(name);
+            }
+            None => {
+                if position != 0 || *index != 0 {
+                    path.push('[');
+                    path.push_str(&index.to_string());
+                    path.push(']');
+                }
+            }
+        }
+    }
+    path
+}
+
+#[derive(Clone, Debug)]
 struct Candidate<'a> {
-    name: String,
+    name: Cow<'a, str>,
     btf: &'a Btf,
-    _ty: &'a BtfType,
     type_id: u32,
 }
 
@@ -1237,10 +1330,11 @@ impl ComputedRelocation {
                 _ => (),
             },
             RelocationKind::FieldLShift64 => {
-                value.value = if cfg!(target_endian = "little") {
-                    64 - u64::from(bit_off + bit_size - byte_off * 8)
-                } else {
-                    u64::from((8 - byte_size) * 8 + (bit_off - byte_off * 8))
+                value.value = cfg_select! {
+                    target_endian = "little" => 64 - u64::from(bit_off + bit_size - byte_off * 8),
+                    target_endian = "big" => {
+                        u64::from((8 - byte_size) * 8 + (bit_off - byte_off * 8))
+                    }
                 }
             }
             RelocationKind::FieldRShift64 => {

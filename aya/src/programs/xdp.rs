@@ -1,15 +1,16 @@
 //! eXpress Data Path (XDP) programs.
 
 use std::{
-    ffi::CString,
+    convert::Infallible,
     hash::Hash,
+    num::NonZeroU32,
     os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, RawFd},
     path::Path,
 };
 
 use aya_obj::{
     generated::{
-        XDP_FLAGS_DRV_MODE, XDP_FLAGS_HW_MODE, XDP_FLAGS_SKB_MODE, bpf_link_type,
+        XDP_FLAGS_DRV_MODE, XDP_FLAGS_HW_MODE, XDP_FLAGS_SKB_MODE, bpf_attach_type, bpf_link_type,
         bpf_prog_type::BPF_PROG_TYPE_XDP,
     },
     programs::XdpAttachType,
@@ -19,8 +20,8 @@ use thiserror::Error;
 use crate::{
     VerifierLogLevel,
     programs::{
-        FdLink, Link, ProgramData, ProgramError, ProgramType, define_link_wrapper, id_as_key,
-        impl_try_from_fdlink, impl_try_into_fdlink, load_program_with_attach_type,
+        FdLink, Link, NetworkInterface, ProgramData, ProgramError, ProgramType,
+        define_link_wrapper, id_as_key, impl_try_from_fdlink, impl_try_into_fdlink, load_program,
     },
     sys::{
         LinkTarget, NetlinkError, SyscallError, bpf_link_create, bpf_link_update,
@@ -48,6 +49,10 @@ pub enum XdpMode {
     /// Native XDP, executed by the network driver.
     Driver,
     /// Hardware offload, executed by the network device.
+    ///
+    /// Drivers accept only a program that was loaded for offload to the
+    /// device. [`Xdp::load`] cannot load one, so this mode applies only to a
+    /// program loaded by other means.
     Hardware,
 }
 
@@ -80,7 +85,7 @@ impl XdpMode {
 /// use aya::{Ebpf, programs::{Xdp, XdpMode}};
 ///
 /// let program: &mut Xdp = bpf.program_mut("intercept_packets").unwrap().try_into()?;
-/// program.attach("eth0", XdpMode::default())?;
+/// program.attach(c"eth0", XdpMode::default())?;
 /// # Ok::<(), aya::EbpfError>(())
 /// ```
 #[derive(Debug)]
@@ -95,80 +100,109 @@ impl Xdp {
     pub const PROGRAM_TYPE: ProgramType = ProgramType::Xdp;
 
     /// Loads the program inside the kernel.
-    pub fn load(&mut self) -> Result<(), ProgramError> {
-        let Self { data, attach_type } = self;
-        load_program_with_attach_type(BPF_PROG_TYPE_XDP, *attach_type, data)
-    }
-
-    /// Attaches the program to the given `interface`.
     ///
-    /// The returned value can be used to detach, see [`Xdp::detach`].
+    /// Pass `None` for a regular load. Pass `Some(interface)` to bind the
+    /// program to a device, which lets the verifier accept calls to XDP
+    /// metadata kfuncs (e.g. `bpf_xdp_metadata_rx_timestamp`). The interface
+    /// can be a name such as `c"eth0"`, a [`NonZeroU32`] index, or a
+    /// [`NetworkInterface`], for example `Some(c"eth0".into())`.
+    ///
+    /// A device-bound program is still executed by the kernel; the binding
+    /// only associates it with the device. Aya does not support loading a
+    /// program for hardware offload: it loads a device-bound program with
+    /// `BPF_F_XDP_DEV_BOUND_ONLY`, which [the kernel never offloads][offload].
+    ///
+    /// [offload]: https://github.com/torvalds/linux/blob/e8f897f4a/kernel/bpf/offload.c#L259
     ///
     /// # Errors
     ///
-    /// If the given `interface` does not exist
+    /// If no interface with the given name exists,
     /// [`ProgramError::UnknownInterface`] is returned.
     ///
-    /// When `bpf_link_create` is unavailable or rejects the request, the call
-    /// transparently falls back to the legacy netlink-based attach path.
-    pub fn attach(&mut self, interface: &str, mode: XdpMode) -> Result<XdpLinkId, ProgramError> {
-        // TODO: avoid this unwrap by adding a new error variant.
-        let c_interface = CString::new(interface).unwrap();
-        let if_index = unsafe { libc::if_nametoindex(c_interface.as_ptr()) };
-        if if_index == 0 {
-            return Err(ProgramError::UnknownInterface {
-                name: interface.to_string(),
-            });
-        }
-        self.attach_to_if_index(if_index, mode)
+    /// # Minimum kernel version
+    ///
+    /// Binding to a device requires Linux 6.3, or Linux 6.7 for a program
+    /// that supports XDP fragments.
+    pub fn load(&mut self, dev_bound: Option<NetworkInterface<'_>>) -> Result<(), ProgramError> {
+        let Self { data, attach_type } = self;
+        let prog_ifindex = dev_bound
+            .map(NetworkInterface::if_index_for_program)
+            .transpose()?;
+        load_program(
+            BPF_PROG_TYPE_XDP,
+            Some(bpf_attach_type::from(*attach_type)),
+            data,
+            prog_ifindex,
+        )
     }
 
-    /// Attaches the program to the given interface index.
+    /// Attaches the program to an interface specified by name or index.
+    ///
+    /// Pass a name such as `c"eth0"`, a [`NonZeroU32`] index, or a [`NetworkInterface`].
+    ///
+    /// Names are resolved in the calling thread's network namespace at the time of
+    /// this call. Indices are used without an interface lookup and must refer to an
+    /// interface in the same namespace.
     ///
     /// The returned value can be used to detach, see [`Xdp::detach`].
     ///
     /// # Errors
     ///
+    /// If no interface with the given name exists,
+    /// [`ProgramError::UnknownInterface`] is returned.
+    ///
+    /// Other interface lookup failures return [`ProgramError::IOError`].
+    ///
     /// When `bpf_link_create` is unavailable or rejects the request, the call
     /// transparently falls back to the legacy netlink-based attach path.
-    pub fn attach_to_if_index(
+    pub fn attach<'a>(
         &mut self,
-        if_index: u32,
+        interface: impl Into<NetworkInterface<'a>>,
         mode: XdpMode,
     ) -> Result<XdpLinkId, ProgramError> {
+        let if_index = interface.into().if_index_for_program()?;
         let Self { data, attach_type } = self;
         let prog_fd = data.fd()?;
         let prog_fd = prog_fd.as_fd();
+        // TODO: Remove this hook when CI runs XDP netlink tests on kernels older than 5.9.
+        let force_netlink = cfg_select! {
+            feature = "test-helpers" => crate::test_helpers::FORCE_NETLINK_XDP.get(),
+            _ => false,
+        };
         let flags = mode.flags();
-        let link = match bpf_link_create(
-            prog_fd,
-            LinkTarget::IfIndex(if_index),
-            *attach_type,
-            flags,
-            None,
-        ) {
-            Ok(link_fd) => XdpLinkInner::Fd(FdLink::new(link_fd)),
-            Err(io_error) => {
-                if io_error.raw_os_error() != Some(libc::EINVAL) {
-                    return Err(ProgramError::SyscallError(SyscallError {
-                        call: "bpf_link_create",
-                        io_error,
-                    }));
+        let link_fd = if force_netlink {
+            None
+        } else {
+            match bpf_link_create(
+                prog_fd,
+                LinkTarget::IfIndex(if_index),
+                *attach_type,
+                flags,
+                None,
+            ) {
+                Ok(link_fd) => Some(link_fd),
+                Err(io_error) => {
+                    if io_error.raw_os_error() != Some(libc::EINVAL) {
+                        return Err(ProgramError::SyscallError(SyscallError {
+                            call: "bpf_link_create",
+                            io_error,
+                        }));
+                    }
+                    None
                 }
-
-                // Fall back to netlink-based attachment.
-
-                let if_index = if_index as i32;
-                unsafe { netlink_set_xdp_fd(if_index, Some(prog_fd), None, mode) }
-                    .map_err(XdpError::NetlinkError)?;
-
-                let prog_fd = prog_fd.as_raw_fd();
-                XdpLinkInner::NlLink(NlLink {
-                    if_index,
-                    prog_fd,
-                    mode,
-                })
             }
+        };
+        let link = if let Some(link_fd) = link_fd {
+            XdpLinkInner::Fd(FdLink::new(link_fd))
+        } else {
+            netlink_set_xdp_fd(if_index, Some(prog_fd), None, mode)
+                .map_err(XdpError::NetlinkError)?;
+
+            XdpLinkInner::NlLink(NlLink {
+                if_index,
+                prog_fd: prog_fd.as_raw_fd(),
+                mode,
+            })
         };
         data.links.insert(XdpLink::new(link))
     }
@@ -214,18 +248,16 @@ impl Xdp {
             }) => {
                 // SAFETY: TODO(https://github.com/aya-rs/aya/issues/612): make this safe by not holding `RawFd`s.
                 let old_prog_fd = unsafe { BorrowedFd::borrow_raw(old_prog_fd) };
-                unsafe {
-                    // Preserve the atomic replacement contract for netlink
-                    // links: only replace the current XDP program if it still
-                    // matches the program fd recorded in this link. The
-                    // netlink API expresses that compare-and-replace operation
-                    // with XDP_FLAGS_REPLACE and IFLA_XDP_EXPECTED_FD, which
-                    // were added in Linux 5.7. On older kernels this request
-                    // is expected to fail in the kernel instead of degrading to
-                    // an unconditional replacement.
-                    netlink_set_xdp_fd(if_index, Some(prog_fd), Some(old_prog_fd), mode)
-                        .map_err(XdpError::NetlinkError)?;
-                }
+                // Preserve the atomic replacement contract for netlink
+                // links: only replace the current XDP program if it still
+                // matches the program fd recorded in this link. The
+                // netlink API expresses that compare-and-replace operation
+                // with XDP_FLAGS_REPLACE and IFLA_XDP_EXPECTED_FD, which
+                // were added in Linux 5.7. On older kernels this request
+                // is expected to fail in the kernel instead of degrading to
+                // an unconditional replacement.
+                netlink_set_xdp_fd(if_index, Some(prog_fd), Some(old_prog_fd), mode)
+                    .map_err(XdpError::NetlinkError)?;
 
                 let prog_fd = prog_fd.as_raw_fd();
                 self.data
@@ -242,16 +274,17 @@ impl Xdp {
 
 #[derive(Debug)]
 pub(crate) struct NlLink {
-    if_index: i32,
+    if_index: NonZeroU32,
     prog_fd: RawFd,
     mode: XdpMode,
 }
 
 #[derive(Debug, Hash, Eq, PartialEq)]
-pub(crate) struct NlLinkId(i32, RawFd);
+pub(crate) struct NlLinkId(NonZeroU32, RawFd);
 
 impl Link for NlLink {
     type Id = NlLinkId;
+    type Error = Infallible;
 
     fn id(&self) -> Self::Id {
         let Self {
@@ -262,14 +295,14 @@ impl Link for NlLink {
         NlLinkId(*if_index, *prog_fd)
     }
 
-    fn detach(self) -> Result<(), ProgramError> {
+    fn detach(self) -> Result<(), Self::Error> {
         let Self {
             if_index,
             prog_fd,
             mode,
         } = self;
         // IFLA_XDP_EXPECTED_FD and XDP_FLAGS_REPLACE were added in Linux 5.7;
-        // see https://github.com/torvalds/linux/commit/92234c8f. Use them
+        // see https://github.com/torvalds/linux/commit/92234c8f1. Use them
         // when available so detach only clears the program represented by this
         // link. On older kernels, skip the expected fd so detach keeps the
         // legacy best-effort behavior instead of failing because the kernel
@@ -278,8 +311,7 @@ impl Link for NlLink {
             // SAFETY: TODO(https://github.com/aya-rs/aya/issues/612): make this safe by not holding `RawFd`s.
             unsafe { BorrowedFd::borrow_raw(prog_fd) }
         });
-        let _unused: Result<(), NetlinkError> =
-            unsafe { netlink_set_xdp_fd(if_index, None, prog_fd, mode) };
+        let _unused: Result<(), NetlinkError> = netlink_set_xdp_fd(if_index, None, prog_fd, mode);
         Ok(())
     }
 }
@@ -300,6 +332,7 @@ pub(crate) enum XdpLinkInner {
 
 impl Link for XdpLinkInner {
     type Id = XdpLinkIdInner;
+    type Error = Infallible;
 
     fn id(&self) -> Self::Id {
         match self {
@@ -308,7 +341,7 @@ impl Link for XdpLinkInner {
         }
     }
 
-    fn detach(self) -> Result<(), ProgramError> {
+    fn detach(self) -> Result<(), Self::Error> {
         match self {
             Self::Fd(link) => link.detach(),
             Self::NlLink(link) => link.detach(),
