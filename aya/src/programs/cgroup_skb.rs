@@ -65,7 +65,12 @@ impl CgroupSkb {
     /// Loads the program inside the kernel.
     pub fn load(&mut self) -> Result<(), ProgramError> {
         let Self { data, attach_type } = self;
-        load_program(BPF_PROG_TYPE_CGROUP_SKB, attach_type.map(Into::into), data)
+        load_program(
+            BPF_PROG_TYPE_CGROUP_SKB,
+            attach_type.map(Into::into),
+            data,
+            None,
+        )
     }
 
     /// Returns the expected attach type of the program.
@@ -148,6 +153,7 @@ enum CgroupSkbLinkInner {
 
 impl Link for CgroupSkbLinkInner {
     type Id = CgroupSkbLinkIdInner;
+    type Error = ProgramError;
 
     fn id(&self) -> Self::Id {
         match self {
@@ -156,9 +162,9 @@ impl Link for CgroupSkbLinkInner {
         }
     }
 
-    fn detach(self) -> Result<(), ProgramError> {
+    fn detach(self) -> Result<(), Self::Error> {
         match self {
-            Self::Fd(fd) => fd.detach(),
+            Self::Fd(fd) => fd.detach().map_err(Into::into),
             Self::ProgAttach(p) => p.detach(),
         }
     }
